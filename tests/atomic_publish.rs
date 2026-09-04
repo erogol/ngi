@@ -261,3 +261,30 @@ fn search_self_heals_torn_index() {
     assert!(stdout.contains("src/f7.rs"), "expected a match in f7.rs, got: {stdout}\n{stderr}");
     assert!(MappedIndex::open(&root.join(".ngi")).is_ok(), "index not healed");
 }
+
+#[test]
+fn zero_byte_lookup_is_incoherent_not_io_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let index_dir = dir.path().join(".ngi");
+    write_index(&small_index(0), &index_dir, dir.path()).unwrap();
+
+    fs::write(index_dir.join("lookup.ngi"), b"").unwrap();
+    let err = MappedIndex::open(&index_dir).err().expect("open should fail");
+    assert!(is_incoherent(&err), "expected IndexIncoherent, got: {err:#}");
+}
+
+#[test]
+fn reader_works_with_read_only_lock_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let index_dir = dir.path().join(".ngi");
+    write_index(&small_index(0), &index_dir, dir.path()).unwrap();
+
+    // Simulate an index built by another user: lock file not writable.
+    let lock = index_dir.join("publish.lock");
+    let mut perms = fs::metadata(&lock).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(0o444);
+    fs::set_permissions(&lock, perms).unwrap();
+
+    assert!(MappedIndex::open(&index_dir).is_ok());
+}

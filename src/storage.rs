@@ -84,7 +84,16 @@ fn publish_lock_exclusive(index_dir: &Path) -> Result<LockGuard> {
 }
 
 fn publish_lock_shared(index_dir: &Path) -> Result<LockGuard> {
-    let file = lock_file(index_dir, PUBLISH_LOCK)?;
+    // Readers open the lock file read-only so a read-only checkout still
+    // works; flock does not need write access. Fall back to creating it only
+    // when it is missing (index published before lock files existed).
+    let file = match fs::File::open(index_dir.join(PUBLISH_LOCK)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => lock_file(index_dir, PUBLISH_LOCK)?,
+        Err(e) => {
+            return Err(IndexIncoherent(format!("failed to open publish.lock: {e}")).into());
+        }
+    };
     file.lock_shared().context("failed to lock publish.lock (shared)")?;
     Ok(LockGuard { _file: file })
 }
@@ -571,12 +580,42 @@ impl MappedIndex {
         let postings_file = fs::File::open(index_dir.join("postings.ngi"))
             .map_err(|e| IndexIncoherent(format!("failed to open postings.ngi: {e}")))?;
 
-        // SAFETY: read-only mapping of files we control
-        let lookup_mmap = unsafe { Mmap::map(&lookup_file)? };
+        // Check sizes against the manifest before mapping: a 0-byte file
+        // cannot be mmapped and must still count as incoherent, not an I/O error.
+        let lookup_len = lookup_file
+            .metadata()
+            .map_err(|e| IndexIncoherent(format!("failed to stat lookup.ngi: {e}")))?
+            .len();
+        if lookup_len != manifest.lookup_len {
+            return Err(IndexIncoherent(format!(
+                "lookup.ngi is {lookup_len} bytes, manifest says {}",
+                manifest.lookup_len
+            ))
+            .into());
+        }
+        let postings_len = postings_file
+            .metadata()
+            .map_err(|e| IndexIncoherent(format!("failed to stat postings.ngi: {e}")))?
+            .len();
+        if postings_len != manifest.postings_len {
+            return Err(IndexIncoherent(format!(
+                "postings.ngi is {postings_len} bytes, manifest says {}",
+                manifest.postings_len
+            ))
+            .into());
+        }
+        if (lookup_len as usize) < HEADER_SIZE {
+            return Err(IndexIncoherent("lookup.ngi too small for header".into()).into());
+        }
 
-        let postings_len = postings_file.metadata()?.len();
+        // SAFETY: read-only mapping of files we control
+        let lookup_mmap = unsafe { Mmap::map(&lookup_file) }
+            .map_err(|e| IndexIncoherent(format!("failed to map lookup.ngi: {e}")))?;
         let postings_mmap = if postings_len > 0 {
-            Some(unsafe { Mmap::map(&postings_file)? })
+            Some(
+                unsafe { Mmap::map(&postings_file) }
+                    .map_err(|e| IndexIncoherent(format!("failed to map postings.ngi: {e}")))?,
+            )
         } else {
             None
         };
@@ -594,7 +633,7 @@ impl MappedIndex {
             && version != VERSION_V2
             && version != VERSION_V3
         {
-            bail!("unsupported index version: {version}");
+            return Err(IndexIncoherent(format!("unsupported index version: {version}")).into());
         }
         let num_entries = u64::from_le_bytes(lookup_mmap[8..16].try_into()?);
 
@@ -623,21 +662,6 @@ impl MappedIndex {
             return Err(IndexIncoherent(format!(
                 "lookup.ngi generation {header_gen} != meta.json gen {}",
                 manifest.generation
-            ))
-            .into());
-        }
-        if lookup_mmap.len() as u64 != manifest.lookup_len {
-            return Err(IndexIncoherent(format!(
-                "lookup.ngi is {} bytes, manifest says {}",
-                lookup_mmap.len(),
-                manifest.lookup_len
-            ))
-            .into());
-        }
-        if postings_len != manifest.postings_len {
-            return Err(IndexIncoherent(format!(
-                "postings.ngi is {postings_len} bytes, manifest says {}",
-                manifest.postings_len
             ))
             .into());
         }
