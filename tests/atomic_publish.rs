@@ -274,7 +274,7 @@ fn zero_byte_lookup_is_incoherent_not_io_error() {
 }
 
 #[test]
-fn reader_works_with_read_only_lock_file() {
+fn open_succeeds_when_publish_lock_is_mode_0444() {
     let dir = tempfile::tempdir().unwrap();
     let index_dir = dir.path().join(".ngi");
     write_index(&small_index(0), &index_dir, dir.path()).unwrap();
