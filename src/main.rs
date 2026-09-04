@@ -12,7 +12,10 @@ use ngi::freshness::{check_freshness, collect_file_states, read_git_head};
 use ngi::indexer::{build_index, incremental_reindex, DEFAULT_MAX_FILE_SIZE};
 use ngi::query::{build_query_plan, explain_plan};
 use ngi::search::search;
-use ngi::storage::{write_index_with_meta, MappedIndex};
+use ngi::storage::{
+    build_lock, extract_json_u64, sweep_temp_files, write_index_with_meta, IndexIncoherent,
+    MappedIndex,
+};
 use ngi::walk::build_walker;
 
 #[derive(Parser)]
@@ -129,6 +132,12 @@ fn auto_build_index() -> Result<(PathBuf, PathBuf)> {
     let index_dir = root.join(".ngi");
 
     let start = Instant::now();
+    let _build = build_lock(&index_dir)?;
+    if MappedIndex::open(&index_dir).is_ok() {
+        // Another process built it while we waited for the lock.
+        return Ok((index_dir, root));
+    }
+    sweep_temp_files(&index_dir);
     eprintln!("Building index (first run)...");
 
     let index = build_index(&root, DEFAULT_MAX_FILE_SIZE)?;
@@ -152,6 +161,25 @@ fn auto_build_index() -> Result<(PathBuf, PathBuf)> {
     );
 
     Ok((index_dir, root))
+}
+
+/// Rebuild an index that failed to open. Holds the build lock; re-checks first
+/// because another process may have healed it while we waited. Any failure is
+/// reported as `IndexIncoherent` so the CLI exits with code 3.
+fn rebuild_incoherent(index_dir: &Path, root: &Path, cause: &anyhow::Error) -> Result<()> {
+    let _build = build_lock(index_dir)?;
+    if MappedIndex::open(index_dir).is_ok() {
+        return Ok(());
+    }
+    eprintln!("Index unreadable ({cause:#}); rebuilding...");
+    sweep_temp_files(index_dir);
+    let rebuild = || -> Result<()> {
+        let index = build_index(root, DEFAULT_MAX_FILE_SIZE)?;
+        let file_states = collect_file_states(root)?;
+        let git_head = read_git_head(root);
+        write_index_with_meta(&index, index_dir, root, Some(&file_states), git_head.as_deref())
+    };
+    rebuild().map_err(|e| IndexIncoherent(format!("{cause:#}; rebuild failed: {e:#}")).into())
 }
 
 /// Read and print stats from meta.json.
@@ -179,15 +207,6 @@ fn print_meta_stats(index_dir: &Path) -> Result<()> {
     println!("  size:     {}", format_size(total_size));
 
     Ok(())
-}
-
-fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let pattern = format!("\"{}\":", key);
-    let pos = json.find(&pattern)?;
-    let rest = &json[pos + pattern.len()..];
-    let trimmed = rest.trim_start();
-    let end = trimmed.find(|c: char| !c.is_ascii_digit())?;
-    trimmed[..end].parse().ok()
 }
 
 fn format_size(bytes: u64) -> String {
@@ -589,11 +608,11 @@ fn run() -> Result<bool> {
                 return Ok(true);
             }
 
-            // --force: remove existing index first
-            if force && index_dir.is_dir() {
-                fs::remove_dir_all(&index_dir)
-                    .context("failed to remove existing .ngi/ directory")?;
-            }
+            // Serialise with every other writer. The old files stay readable
+            // until the atomic publish swaps them; --force just skips the
+            // incremental path.
+            let _build = build_lock(&index_dir)?;
+            sweep_temp_files(&index_dir);
 
             let git_head = read_git_head(&root);
             let start = Instant::now();
@@ -759,25 +778,38 @@ fn run() -> Result<bool> {
                 None => auto_build_index()?,
             };
 
+            // Incoherent index (torn publish, older format, corruption) counts
+            // as stale: rebuild it in full.
+            if let Err(e) = MappedIndex::open(&index_dir) {
+                rebuild_incoherent(&index_dir, &root, &e)?;
+            }
+
             // Auto-reindex if stale
             if index_dir.join("filemeta.bin").exists()
                 && let Ok(report) = check_freshness(&index_dir, &root)
                 && !report.is_fresh
             {
-                let n_changes = report.changed.len() + report.added.len() + report.deleted.len();
-                eprintln!("Auto-reindexing ({} files changed)...", n_changes);
-                let old_index = MappedIndex::open(&index_dir)?;
-                let new_index = incremental_reindex(&root, &index_dir, &report, &old_index, DEFAULT_MAX_FILE_SIZE)?;
-                drop(old_index); // release mmap before overwriting
-                let file_states = collect_file_states(&root)?;
-                let git_head = read_git_head(&root);
-                write_index_with_meta(
-                    &new_index,
-                    &index_dir,
-                    &root,
-                    Some(&file_states),
-                    git_head.as_deref(),
-                )?;
+                let _build = build_lock(&index_dir)?;
+                // Re-check under the lock: a concurrent search may have
+                // already rebuilt while we waited.
+                let report = check_freshness(&index_dir, &root)?;
+                if !report.is_fresh {
+                    sweep_temp_files(&index_dir);
+                    let n_changes = report.changed.len() + report.added.len() + report.deleted.len();
+                    eprintln!("Auto-reindexing ({} files changed)...", n_changes);
+                    let old_index = MappedIndex::open(&index_dir)?;
+                    let new_index = incremental_reindex(&root, &index_dir, &report, &old_index, DEFAULT_MAX_FILE_SIZE)?;
+                    drop(old_index); // release mmap before publishing
+                    let file_states = collect_file_states(&root)?;
+                    let git_head = read_git_head(&root);
+                    write_index_with_meta(
+                        &new_index,
+                        &index_dir,
+                        &root,
+                        Some(&file_states),
+                        git_head.as_deref(),
+                    )?;
+                }
             }
 
             let result = search(
@@ -930,7 +962,13 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::from(1), // no matches (like grep)
         Err(e) => {
             eprintln!("error: {e:#}");
-            ExitCode::from(1)
+            if e.downcast_ref::<IndexIncoherent>().is_some() {
+                // Distinct code so wrappers can tell "index unreadable" from
+                // "no matches" / other errors.
+                ExitCode::from(3)
+            } else {
+                ExitCode::from(1)
+            }
         }
     }
 }

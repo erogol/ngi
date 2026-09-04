@@ -1,19 +1,251 @@
 //! On-disk storage format and mmap reader for the n-gram index.
 //!
-//! Three files in the `.ngi/` directory:
+//! Files in the `.ngi/` directory:
 //! - `lookup.ngi`:   32-byte header + sorted array of 16-byte entries (hash, offset, length)
 //! - `postings.ngi`: contiguous blocks of delta+varint encoded file IDs
 //! - `files.txt`:    one file path per line (file_id → path mapping)
-//! - `meta.json`:    build metadata
+//! - `meta.json`:    build metadata + coherence manifest (gen nonce, lengths, crc32)
+//! - `build.lock`:   flock held by a writer for the whole rebuild
+//! - `publish.lock`: flock held exclusive during the renames, shared during open
 
 use std::cmp::Ordering;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
+
+// ---------------------------------------------------------------------------
+// Atomic publication
+// ---------------------------------------------------------------------------
+//
+// Index files are never written in place. Each file is streamed into a temp
+// file in the same directory, fsynced, then renamed over the live name. The
+// renames happen under an exclusive `publish.lock`; readers hold the same lock
+// shared while they open, so a reader never sees a mix of two generations.
+// Writers hold `build.lock` exclusive for the whole rebuild so concurrent
+// stale searches produce one rebuild, not N.
+
+const BUILD_LOCK: &str = "build.lock";
+const PUBLISH_LOCK: &str = "publish.lock";
+const TMP_MARKER: &str = ".tmp.";
+
+/// Error returned by `MappedIndex::open` when the files on disk do not belong
+/// to one coherent generation (torn publish, pre-manifest binary, corruption).
+/// Callers treat this as "stale — rebuild".
+#[derive(Debug)]
+pub struct IndexIncoherent(pub String);
+
+impl std::fmt::Display for IndexIncoherent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "index incoherent: {}", self.0)
+    }
+}
+
+impl std::error::Error for IndexIncoherent {}
+
+/// Guard that holds a file lock until dropped.
+pub struct LockGuard {
+    _file: fs::File,
+}
+
+fn lock_file(index_dir: &Path, name: &str) -> Result<fs::File> {
+    if !index_dir.is_dir() {
+        return Err(IndexIncoherent(format!(
+            "index directory {} does not exist",
+            index_dir.display()
+        ))
+        .into());
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(index_dir.join(name))
+        .with_context(|| format!("failed to open {name}"))
+}
+
+/// Take the exclusive build lock. Blocks while another process rebuilds.
+pub fn build_lock(index_dir: &Path) -> Result<LockGuard> {
+    fs::create_dir_all(index_dir)
+        .with_context(|| format!("failed to create {}", index_dir.display()))?;
+    let file = lock_file(index_dir, BUILD_LOCK)?;
+    file.lock().context("failed to lock build.lock")?;
+    Ok(LockGuard { _file: file })
+}
+
+fn publish_lock_exclusive(index_dir: &Path) -> Result<LockGuard> {
+    let file = lock_file(index_dir, PUBLISH_LOCK)?;
+    file.lock().context("failed to lock publish.lock")?;
+    Ok(LockGuard { _file: file })
+}
+
+fn publish_lock_shared(index_dir: &Path) -> Result<LockGuard> {
+    let file = lock_file(index_dir, PUBLISH_LOCK)?;
+    file.lock_shared().context("failed to lock publish.lock (shared)")?;
+    Ok(LockGuard { _file: file })
+}
+
+/// Remove temp files left by a crashed writer. Call only under the build lock.
+pub fn sweep_temp_files(index_dir: &Path) {
+    let Ok(entries) = fs::read_dir(index_dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().contains(TMP_MARKER) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn random_u64() -> u64 {
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64,
+    );
+    h.write_u32(std::process::id());
+    h.finish()
+}
+
+/// A file being written for later atomic publication.
+struct StagedFile {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    writer: BufWriter<fs::File>,
+    len: u64,
+    crc: crc32fast::Hasher,
+    finished: bool,
+}
+
+/// A fully written, fsynced temp file waiting for its rename.
+struct Staged {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    len: u64,
+    crc32: u32,
+}
+
+impl StagedFile {
+    fn create(index_dir: &Path, name: &str) -> Result<Self> {
+        let tmp_path = index_dir.join(format!(
+            "{name}{TMP_MARKER}{}.{}",
+            std::process::id(),
+            random_u64()
+        ));
+        let file = fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+        Ok(StagedFile {
+            tmp_path,
+            final_path: index_dir.join(name),
+            writer: BufWriter::new(file),
+            len: 0,
+            crc: crc32fast::Hasher::new(),
+            finished: false,
+        })
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        self.writer.write_all(data)?;
+        self.len += data.len() as u64;
+        self.crc.update(data);
+        Ok(())
+    }
+
+    /// Flush and fsync. The temp file survives the drop of `self` after this.
+    fn finish(mut self) -> Result<Staged> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_all()?;
+        self.finished = true;
+        Ok(Staged {
+            tmp_path: self.tmp_path.clone(),
+            final_path: self.final_path.clone(),
+            len: self.len,
+            crc32: self.crc.clone().finalize(),
+        })
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+/// Rename every staged file over its live name, in order, under the exclusive
+/// publish lock. Removes the temp files on failure.
+fn publish(index_dir: &Path, staged: Vec<Staged>) -> Result<()> {
+    let _guard = publish_lock_exclusive(index_dir)?;
+    let mut pending = staged.into_iter();
+    for s in pending.by_ref() {
+        if let Err(e) = fs::rename(&s.tmp_path, &s.final_path) {
+            let _ = fs::remove_file(&s.tmp_path);
+            for rest in pending {
+                let _ = fs::remove_file(&rest.tmp_path);
+            }
+            return Err(e).with_context(|| format!("failed to publish {}", s.final_path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Coherence manifest stored in meta.json.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub generation: u64,
+    pub postings_len: u64,
+    pub postings_crc32: u32,
+    pub lookup_len: u64,
+    pub files_txt_len: u64,
+    pub files_txt_crc32: u32,
+}
+
+/// Extract an unsigned integer value for `key` from a flat JSON object.
+/// meta.json is written by this crate with integer values only, so a
+/// dependency-free scan is enough.
+pub fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let pattern = format!("\"{}\":", key);
+    let pos = json.find(&pattern)?;
+    let rest = &json[pos + pattern.len()..];
+    let trimmed = rest.trim_start();
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    trimmed[..end].parse().ok()
+}
+
+fn read_manifest(index_dir: &Path) -> Result<Manifest> {
+    let text = fs::read_to_string(index_dir.join("meta.json"))
+        .map_err(|e| IndexIncoherent(format!("failed to read meta.json: {e}")))?;
+    let field = |key: &str| extract_json_u64(&text, key);
+    let u32_field = |key: &str| field(key).and_then(|v| u32::try_from(v).ok());
+    match (
+        field("gen"),
+        field("postings_len"),
+        u32_field("postings_crc32"),
+        field("lookup_len"),
+        field("files_txt_len"),
+        u32_field("files_txt_crc32"),
+    ) {
+        (Some(g), Some(pl), Some(pc), Some(ll), Some(fl), Some(fc)) => Ok(Manifest {
+            generation: g,
+            postings_len: pl,
+            postings_crc32: pc,
+            lookup_len: ll,
+            files_txt_len: fl,
+            files_txt_crc32: fc,
+        }),
+        _ => Err(IndexIncoherent(
+            "meta.json has no coherence manifest (index written by an older ngi)".into(),
+        )
+        .into()),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // File metadata for incremental reindex
@@ -31,7 +263,20 @@ pub struct FileState {
 ///
 /// Format: num_files(u64) then for each file: path_len(u32), path bytes, mtime(u64), size(u64).
 pub fn write_filemeta(states: &[FileState], index_dir: &Path) -> Result<()> {
-    let path = index_dir.join("filemeta.bin");
+    fs::create_dir_all(index_dir)?;
+    let staged = stage_filemeta(states, index_dir)?;
+    publish(index_dir, vec![staged])
+}
+
+fn stage_filemeta(states: &[FileState], index_dir: &Path) -> Result<Staged> {
+    let mut staged = StagedFile::create(index_dir, "filemeta.bin")?;
+    staged
+        .write_all(&encode_filemeta(states))
+        .context("failed to write filemeta.bin")?;
+    staged.finish()
+}
+
+fn encode_filemeta(states: &[FileState]) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     buf.extend_from_slice(&(states.len() as u64).to_le_bytes());
     for s in states {
@@ -41,8 +286,7 @@ pub fn write_filemeta(states: &[FileState], index_dir: &Path) -> Result<()> {
         buf.extend_from_slice(&s.mtime.to_le_bytes());
         buf.extend_from_slice(&s.size.to_le_bytes());
     }
-    fs::write(&path, &buf).context("failed to write filemeta.bin")?;
-    Ok(())
+    buf
 }
 
 /// Read file metadata from `filemeta.bin`.
@@ -87,10 +331,14 @@ pub fn read_filemeta(index_dir: &Path) -> Result<Vec<FileState>> {
 use crate::indexer::InMemoryIndex;
 
 const MAGIC: [u8; 4] = *b"NGI\x01";
-const VERSION: u32 = 3;
-/// We accept older versions for backward compatibility.
+/// v4 = v3 layout with the generation nonce in the reserved header bytes (24..32)
+/// and a coherence manifest in meta.json.
+const VERSION: u32 = 4;
+/// We accept older versions for backward compatibility of the byte layout;
+/// they still fail the manifest check and get rebuilt.
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
+const VERSION_V3: u32 = 3;
 const HEADER_SIZE: usize = 32;
 const ENTRY_SIZE: usize = 16;
 
@@ -201,14 +449,14 @@ pub fn write_index_with_meta(
     git_head: Option<&str>,
 ) -> Result<()> {
     fs::create_dir_all(index_dir)?;
+    let generation = random_u64();
 
     // Sort n-grams by hash for binary-searchable lookup
     let mut sorted_hashes: Vec<u64> = index.postings.keys().copied().collect();
     sorted_hashes.sort_unstable();
 
-    // 1. Write postings.ngi — collect (hash, offset, length) for each entry
-    let postings_path = index_dir.join("postings.ngi");
-    let mut postings_file = fs::File::create(&postings_path)?;
+    // 1. Stage postings.ngi — collect (hash, offset, length) for each entry
+    let mut postings = StagedFile::create(index_dir, "postings.ngi")?;
     let mut entries: Vec<(u64, u32, u32)> = Vec::with_capacity(sorted_hashes.len());
     let mut offset: u32 = 0;
 
@@ -216,35 +464,43 @@ pub fn write_index_with_meta(
         let posting_list = &index.postings[&hash];
         let encoded = encode_posting_list(posting_list);
         let length = encoded.len() as u32;
-        postings_file.write_all(&encoded)?;
+        postings.write_all(&encoded)?;
         entries.push((hash, offset, length));
         offset += length;
     }
+    let postings = postings.finish()?;
 
-    // 2. Write lookup.ngi — header + sorted entries
-    let lookup_path = index_dir.join("lookup.ngi");
-    let mut lookup_file = fs::File::create(&lookup_path)?;
+    // 2. Stage lookup.ngi — header + sorted entries
+    let mut lookup = StagedFile::create(index_dir, "lookup.ngi")?;
 
     // Header (32 bytes)
-    lookup_file.write_all(&MAGIC)?;
-    lookup_file.write_all(&VERSION.to_le_bytes())?;
-    lookup_file.write_all(&(entries.len() as u64).to_le_bytes())?;
-    lookup_file.write_all(&(index.files.len() as u64).to_le_bytes())?;
-    lookup_file.write_all(&[0u8; 8])?; // reserved
+    lookup.write_all(&MAGIC)?;
+    lookup.write_all(&VERSION.to_le_bytes())?;
+    lookup.write_all(&(entries.len() as u64).to_le_bytes())?;
+    lookup.write_all(&(index.files.len() as u64).to_le_bytes())?;
+    lookup.write_all(&generation.to_le_bytes())?; // v4: generation nonce
 
     // Entries (16 bytes each)
     for &(hash, off, len) in &entries {
-        lookup_file.write_all(&hash.to_le_bytes())?;
-        lookup_file.write_all(&off.to_le_bytes())?;
-        lookup_file.write_all(&len.to_le_bytes())?;
+        lookup.write_all(&hash.to_le_bytes())?;
+        lookup.write_all(&off.to_le_bytes())?;
+        lookup.write_all(&len.to_le_bytes())?;
     }
+    let lookup = lookup.finish()?;
 
-    // 3. Write files.txt — one path per line
-    let files_path = index_dir.join("files.txt");
-    fs::write(&files_path, index.files.join("\n"))?;
+    // 3. Stage files.txt — one path per line
+    let mut files_txt = StagedFile::create(index_dir, "files.txt")?;
+    files_txt.write_all(index.files.join("\n").as_bytes())?;
+    let files_txt = files_txt.finish()?;
 
-    // 4. Write meta.json
-    let meta_path = index_dir.join("meta.json");
+    // 4. Stage filemeta.bin if provided
+    let filemeta = match file_states {
+        Some(states) => Some(stage_filemeta(states, index_dir)?),
+        None => None,
+    };
+
+    // 5. Stage meta.json — build info plus the coherence manifest. Published
+    //    last: it is the commit record readers validate every other file against.
     let root_escaped = root
         .to_string_lossy()
         .replace('\\', "\\\\")
@@ -259,22 +515,31 @@ pub fn write_index_with_meta(
         None => String::new(),
     };
     let meta = format!(
-        "{{\n  \"version\": 1,\n  \"root\": \"{}\",\n{}  \"file_count\": {},\n  \"ngram_count\": {},\n  \"built_at_unix\": {},\n  \"build_duration_ms\": {}\n}}\n",
+        "{{\n  \"version\": 1,\n  \"root\": \"{}\",\n{}  \"file_count\": {},\n  \"ngram_count\": {},\n  \"built_at_unix\": {},\n  \"build_duration_ms\": {},\n  \"gen\": {},\n  \"postings_len\": {},\n  \"postings_crc32\": {},\n  \"lookup_len\": {},\n  \"files_txt_len\": {},\n  \"files_txt_crc32\": {}\n}}\n",
         root_escaped,
         git_head_line,
         index.files.len(),
         index.postings.len(),
         built_at,
         duration_ms,
+        generation,
+        postings.len,
+        postings.crc32,
+        lookup.len,
+        files_txt.len,
+        files_txt.crc32,
     );
-    fs::write(&meta_path, meta)?;
+    let mut meta_file = StagedFile::create(index_dir, "meta.json")?;
+    meta_file.write_all(meta.as_bytes())?;
+    let meta_file = meta_file.finish()?;
 
-    // 5. Write filemeta.bin if provided
-    if let Some(states) = file_states {
-        write_filemeta(states, index_dir)?;
+    // 6. Publish: rename everything under the exclusive publish lock.
+    let mut staged = vec![postings, lookup, files_txt];
+    if let Some(fm) = filemeta {
+        staged.push(fm);
     }
-
-    Ok(())
+    staged.push(meta_file);
+    publish(index_dir, staged)
 }
 
 // ---------------------------------------------------------------------------
@@ -293,11 +558,18 @@ pub struct MappedIndex {
 
 impl MappedIndex {
     /// Open an existing index from the `.ngi/` directory.
+    ///
+    /// Holds the shared publish lock while it opens and validates the files, so
+    /// a concurrent writer cannot swap generations under it. Any mismatch
+    /// against the meta.json manifest returns `IndexIncoherent`.
     pub fn open(index_dir: &Path) -> Result<Self> {
-        let lookup_file =
-            fs::File::open(index_dir.join("lookup.ngi")).context("failed to open lookup.ngi")?;
+        let _guard = publish_lock_shared(index_dir)?;
+        let manifest = read_manifest(index_dir)?;
+
+        let lookup_file = fs::File::open(index_dir.join("lookup.ngi"))
+            .map_err(|e| IndexIncoherent(format!("failed to open lookup.ngi: {e}")))?;
         let postings_file = fs::File::open(index_dir.join("postings.ngi"))
-            .context("failed to open postings.ngi")?;
+            .map_err(|e| IndexIncoherent(format!("failed to open postings.ngi: {e}")))?;
 
         // SAFETY: read-only mapping of files we control
         let lookup_mmap = unsafe { Mmap::map(&lookup_file)? };
@@ -311,28 +583,79 @@ impl MappedIndex {
 
         // Validate header
         if lookup_mmap.len() < HEADER_SIZE {
-            bail!("lookup.ngi too small for header");
+            return Err(IndexIncoherent("lookup.ngi too small for header".into()).into());
         }
         if lookup_mmap[0..4] != MAGIC {
-            bail!("invalid magic bytes in lookup.ngi");
+            return Err(IndexIncoherent("invalid magic bytes in lookup.ngi".into()).into());
         }
         let version = u32::from_le_bytes(lookup_mmap[4..8].try_into()?);
-        if version != VERSION && version != VERSION_V1 && version != VERSION_V2 {
+        if version != VERSION
+            && version != VERSION_V1
+            && version != VERSION_V2
+            && version != VERSION_V3
+        {
             bail!("unsupported index version: {version}");
         }
         let num_entries = u64::from_le_bytes(lookup_mmap[8..16].try_into()?);
 
         let expected_size = HEADER_SIZE + (num_entries as usize) * ENTRY_SIZE;
         if lookup_mmap.len() < expected_size {
-            bail!(
+            return Err(IndexIncoherent(format!(
                 "lookup.ngi truncated: expected at least {expected_size} bytes, got {}",
                 lookup_mmap.len()
-            );
+            ))
+            .into());
         }
 
         // Load file list
-        let files_content =
-            fs::read_to_string(index_dir.join("files.txt")).context("failed to read files.txt")?;
+        let files_bytes = fs::read(index_dir.join("files.txt"))
+            .map_err(|e| IndexIncoherent(format!("failed to read files.txt: {e}")))?;
+
+        // Coherence: every file must belong to the manifest's generation.
+        if version != VERSION {
+            return Err(IndexIncoherent(format!(
+                "lookup.ngi is format v{version}; manifest requires v{VERSION}"
+            ))
+            .into());
+        }
+        let header_gen = u64::from_le_bytes(lookup_mmap[24..32].try_into()?);
+        if header_gen != manifest.generation {
+            return Err(IndexIncoherent(format!(
+                "lookup.ngi generation {header_gen} != meta.json gen {}",
+                manifest.generation
+            ))
+            .into());
+        }
+        if lookup_mmap.len() as u64 != manifest.lookup_len {
+            return Err(IndexIncoherent(format!(
+                "lookup.ngi is {} bytes, manifest says {}",
+                lookup_mmap.len(),
+                manifest.lookup_len
+            ))
+            .into());
+        }
+        if postings_len != manifest.postings_len {
+            return Err(IndexIncoherent(format!(
+                "postings.ngi is {postings_len} bytes, manifest says {}",
+                manifest.postings_len
+            ))
+            .into());
+        }
+        let postings_crc = match &postings_mmap {
+            Some(m) => crc32fast::hash(&m[..]),
+            None => crc32fast::hash(&[]),
+        };
+        if postings_crc != manifest.postings_crc32 {
+            return Err(IndexIncoherent("postings.ngi checksum mismatch".into()).into());
+        }
+        if files_bytes.len() as u64 != manifest.files_txt_len
+            || crc32fast::hash(&files_bytes) != manifest.files_txt_crc32
+        {
+            return Err(IndexIncoherent("files.txt does not match manifest".into()).into());
+        }
+
+        let files_content = String::from_utf8(files_bytes)
+            .map_err(|e| IndexIncoherent(format!("files.txt is not UTF-8: {e}")))?;
         let files: Vec<String> = if files_content.is_empty() {
             Vec::new()
         } else {
