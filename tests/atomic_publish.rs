@@ -288,3 +288,101 @@ fn open_succeeds_when_publish_lock_is_mode_0444() {
 
     assert!(MappedIndex::open(&index_dir).is_ok());
 }
+
+// ============================================================================
+// Search auto-reindex falls back to a full rebuild
+// ============================================================================
+
+fn append_late_needle(root: &Path) {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("src/f3.rs"))
+        .unwrap();
+    f.write_all(b"fn late_needle_fn() {}\n").unwrap();
+}
+
+fn search_late_needle(root: &Path) -> (bool, String, String) {
+    let out = ngi_bin()
+        .args(["search", "--json", "--no-color", "late_needle_fn"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn search_rebuilds_when_filemeta_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    make_tree(&root, 20);
+    assert!(ngi_bin().args(["index"]).current_dir(&root).status().unwrap().success());
+
+    fs::write(root.join(".ngi/filemeta.bin"), b"garbage").unwrap();
+    append_late_needle(&root);
+
+    let (ok, stdout, stderr) = search_late_needle(&root);
+    assert!(ok, "search failed: {stderr}");
+    assert!(stdout.contains("src/f3.rs"), "stale index served: {stdout}\n{stderr}");
+    assert!(stderr.contains("rebuilding in full"), "no fallback message: {stderr}");
+    assert!(!stderr.contains("freshness check still fails"), "{stderr}");
+    let report = ngi::freshness::check_freshness(&root.join(".ngi"), &root).unwrap();
+    assert!(report.is_fresh, "index not fresh after rebuild");
+}
+
+#[test]
+fn search_rebuilds_when_filemeta_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    make_tree(&root, 20);
+    assert!(ngi_bin().args(["index"]).current_dir(&root).status().unwrap().success());
+
+    fs::remove_file(root.join(".ngi/filemeta.bin")).unwrap();
+    append_late_needle(&root);
+
+    let (ok, stdout, stderr) = search_late_needle(&root);
+    assert!(ok, "search failed: {stderr}");
+    assert!(stdout.contains("src/f3.rs"), "stale index served: {stdout}\n{stderr}");
+    assert!(root.join(".ngi/filemeta.bin").exists(), "filemeta.bin not restored");
+}
+
+#[test]
+fn search_keeps_old_index_when_incremental_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    make_tree(&root, 300);
+    assert!(ngi_bin().args(["index"]).current_dir(&root).status().unwrap().success());
+    let lookup = root.join(".ngi/lookup.ngi");
+
+    fs::write(root.join(".ngi/filemeta.bin"), b"garbage").unwrap();
+    append_late_needle(&root);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let poller = {
+        let stop = stop.clone();
+        let lookup = lookup.clone();
+        thread::spawn(move || {
+            let mut missing = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                if !lookup.exists() {
+                    missing += 1;
+                }
+                thread::sleep(Duration::from_micros(200));
+            }
+            missing
+        })
+    };
+
+    let (ok, stdout, stderr) = search_late_needle(&root);
+    stop.store(true, Ordering::Relaxed);
+    let missing = poller.join().unwrap();
+
+    assert!(ok, "search failed: {stderr}");
+    assert!(stdout.contains("src/f3.rs"), "stale index served: {stdout}\n{stderr}");
+    assert_eq!(missing, 0, "lookup.ngi was missing during the fallback rebuild");
+    assert!(MappedIndex::open(&root.join(".ngi")).is_ok());
+}

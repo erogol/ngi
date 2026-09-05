@@ -784,22 +784,28 @@ fn run() -> Result<bool> {
                 rebuild_incoherent(&index_dir, &root, &e)?;
             }
 
-            // Auto-reindex if stale
-            if index_dir.join("filemeta.bin").exists()
-                && let Ok(report) = check_freshness(&index_dir, &root)
-                && !report.is_fresh
-            {
+            // Auto-reindex if stale. Unknown freshness (missing or corrupt
+            // filemeta.bin) counts as stale, and a failed incremental step
+            // falls back to a full rebuild — same policy as `ngi index`. The
+            // old index stays published until the new one is renamed in.
+            if !matches!(check_freshness(&index_dir, &root), Ok(r) if r.is_fresh) {
                 let _build = build_lock(&index_dir)?;
-                // Re-check under the lock: a concurrent search may have
-                // already rebuilt while we waited.
-                let report = check_freshness(&index_dir, &root)?;
-                if !report.is_fresh {
-                    sweep_temp_files(&index_dir);
-                    let n_changes = report.changed.len() + report.added.len() + report.deleted.len();
-                    eprintln!("Auto-reindexing ({} files changed)...", n_changes);
-                    let old_index = MappedIndex::open(&index_dir)?;
-                    let new_index = incremental_reindex(&root, &index_dir, &report, &old_index, DEFAULT_MAX_FILE_SIZE)?;
-                    drop(old_index); // release mmap before publishing
+                sweep_temp_files(&index_dir);
+                // try_incremental_reindex re-checks freshness under the lock:
+                // a concurrent search may have already rebuilt while we waited.
+                let (new_index, fell_back) =
+                    match try_incremental_reindex(&root, &index_dir, DEFAULT_MAX_FILE_SIZE) {
+                        Ok(None) => (None, false),
+                        Ok(Some((idx, desc))) => {
+                            eprintln!("Auto-reindexing ({desc})...");
+                            (Some(idx), false)
+                        }
+                        Err(e) => {
+                            eprintln!("Auto-reindex: incremental failed ({e:#}); rebuilding in full...");
+                            (Some(build_index(&root, DEFAULT_MAX_FILE_SIZE)?), true)
+                        }
+                    };
+                if let Some(new_index) = new_index {
                     let file_states = collect_file_states(&root)?;
                     let git_head = read_git_head(&root);
                     write_index_with_meta(
@@ -809,6 +815,12 @@ fn run() -> Result<bool> {
                         Some(&file_states),
                         git_head.as_deref(),
                     )?;
+                    if fell_back && let Err(e) = check_freshness(&index_dir, &root) {
+                        eprintln!(
+                            "warning: index rebuilt but freshness check still fails ({e:#}); \
+                             every search will rebuild until this is fixed"
+                        );
+                    }
                 }
             }
 
