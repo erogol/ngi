@@ -1,7 +1,7 @@
 # ngi — N-gram Indexed Regex Search
 
 [![CI](https://github.com/erogol/ngi/actions/workflows/ci.yml/badge.svg)](https://github.com/erogol/ngi/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Made with KeCHe](https://img.shields.io/badge/made_with-KeCHe-8A2BE2)](https://github.com/coqui-ai/keche)
 
 Fast regex search over large codebases. Builds a trigram index to pre-filter files, then delegates matching to [ripgrep](https://github.com/BurntSushi/rg) for SIMD-accelerated regex.
@@ -125,4 +125,4 @@ Context arrays are empty unless `-C`/`-A`/`-B` is used. Modes: `indexed`, `rg-fu
 
 ## License
 
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE): MIT-style terms for everyone except Anthropic, PBC.
